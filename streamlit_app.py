@@ -23,21 +23,23 @@ LABELS = {"aceh": "Arabika Aceh", "sidikalang": "Arabika Sidikalang", "toraja": 
 IMG_SIZE = (224, 224)
 MAX_SIDE = 512
 CONF_THRESHOLD = 0.80
-WEIGHTS_SHA256 = "6f6788f0104cac360058203df0191eb52437b7b46983f255d06cf936501a4898"
 
 st.set_page_config(page_title="Klasifikasi Asal Kopi Arabika", page_icon="☕", layout="wide")
 
 
 # ---------------------------------------------------------------- model
 def build_model():
-    """Arsitektur identik dengan notebook: ResNet-50 + GAP + Dense128 + Dropout0.4 + Softmax."""
-    base = ResNet50(weights=None, include_top=False, input_shape=IMG_SIZE + (3,))
-    inputs = tf.keras.Input(shape=IMG_SIZE + (3,))
+    """Arsitektur identik dengan notebook: ResNet-50 + GAP + Dense128 + Dropout0.4 + Softmax.
+
+    Nama layer ditulis eksplisit agar cocok dengan file bobot yang diekspor dari notebook.
+    """
+    base = ResNet50(weights=None, include_top=False, input_shape=IMG_SIZE + (3,), name="resnet50")
+    inputs = tf.keras.Input(shape=IMG_SIZE + (3,), name="input_image")
     x = base(inputs, training=False)
-    x = tf.keras.layers.GlobalAveragePooling2D()(x)
-    x = tf.keras.layers.Dense(128, activation="relu")(x)
-    x = tf.keras.layers.Dropout(0.4)(x)
-    outputs = tf.keras.layers.Dense(len(CLASSES), activation="softmax")(x)
+    x = tf.keras.layers.GlobalAveragePooling2D(name="gap")(x)
+    x = tf.keras.layers.Dense(128, activation="relu", name="dense_128")(x)
+    x = tf.keras.layers.Dropout(0.4, name="dropout")(x)
+    outputs = tf.keras.layers.Dense(len(CLASSES), activation="softmax", name="output")(x)
     return tf.keras.Model(inputs, outputs, name="ResNet50_Coffee_Classification")
 
 
@@ -45,10 +47,11 @@ def build_model():
 def load_model():
     parts = sorted(glob.glob(os.path.join(HERE, "model", "model.weights.h5.part*")))
     if not parts:
-        raise FileNotFoundError("Folder model/ kosong. Upload file model.weights.h5.part01 s.d. part05.")
+        raise FileNotFoundError("Folder model/ kosong. Upload semua file model.weights.h5.part*.")
     data = b"".join(open(p, "rb").read() for p in parts)
-    if hashlib.sha256(data).hexdigest() != WEIGHTS_SHA256:
-        raise ValueError(f"File bobot tidak utuh ({len(parts)} bagian ditemukan). Pastikan part01 s.d. part05 ter-upload semua.")
+    expected = open(os.path.join(HERE, "model", "weights.sha256")).read().strip()
+    if hashlib.sha256(data).hexdigest() != expected:  # cek keutuhan setelah digabung
+        raise ValueError(f"File bobot tidak utuh ({len(parts)} bagian ditemukan). Upload ulang folder model/.")
     path = os.path.join(tempfile.gettempdir(), "coffee_model.weights.h5")
     with open(path, "wb") as f:
         f.write(data)
