@@ -23,6 +23,12 @@ LABELS = {"aceh": "Arabika Aceh", "sidikalang": "Arabika Sidikalang", "toraja": 
 IMG_SIZE = (224, 224)
 MAX_SIDE = 512
 CONF_THRESHOLD = 0.80
+# Penjaga foto di luar data latih (out-of-distribution). Skornya = 1 - rata-rata kemiripan kosinus
+# embedding GAP terhadap 5 foto kopi latih terdekat. Pada 330 foto kopi (leave-one-out) skor
+# tertinggi 0,233; pada 61 foto non-kopi (orang, grafik) skor terendah 0,319 dan foto orang >= 0,517.
+OOD_K = 5
+OOD_WARN = 0.30    # di atas ini: foto kurang mirip data latih, prediksi tetap ditampilkan dengan peringatan
+OOD_REJECT = 0.45  # di atas ini: dianggap bukan foto biji kopi, prediksi asal tidak ditampilkan
 
 st.set_page_config(page_title="Klasifikasi Asal Kopi Arabika", page_icon="☕", layout="wide")
 
@@ -60,6 +66,18 @@ def load_model():
     return model
 
 
+@st.cache_resource
+def load_reference():
+    """Embedding GAP (sudah dinormalisasi L2) dari 330 foto kopi dataset, untuk mendeteksi foto bukan kopi."""
+    return np.load(os.path.join(HERE, "model", "ref_embeddings.npz"))["emb"].astype("float32")
+
+
+def ood_score(emb, ref):
+    """1 - rata-rata kemiripan kosinus ke OOD_K foto kopi terdekat. Makin besar, makin tidak mirip kopi."""
+    e = emb / (np.linalg.norm(emb) + 1e-8)
+    return float(1.0 - np.sort(ref @ e)[-OOD_K:].mean())
+
+
 # ---------------------------------------------------------------- preprocessing & prediksi
 def standardize(image):
     """Sama dengan notebook: koreksi orientasi EXIF, sisi terpanjang 512 px, lalu 224x224 nearest."""
@@ -78,12 +96,14 @@ def predict_with_gradcam(model, img224):
         out = conv
         for layer in head:
             out = layer(out, training=False)
+            if layer.name == "gap":
+                emb = out[0].numpy()  # embedding 2048 untuk cek foto bukan kopi
         idx = int(tf.argmax(out[0]))
         score = out[:, idx]
     grads = tape.gradient(score, conv)[0]
     weights = tf.reduce_mean(grads, axis=(0, 1))
     cam = tf.nn.relu(tf.reduce_sum(conv[0] * weights, axis=-1)).numpy()
-    return out[0].numpy(), cam / (cam.max() + 1e-8)
+    return out[0].numpy(), cam / (cam.max() + 1e-8), emb
 
 
 def overlay(img224, cam):
@@ -104,6 +124,10 @@ def pct(v, d=1):
     return f"{v:.{d}%}".replace(".", ",")
 
 
+def dec(v):
+    return f"{v:.2f}".replace(".", ",")
+
+
 # ---------------------------------------------------------------- tampilan
 st.markdown("""
 <style>
@@ -118,6 +142,7 @@ st.markdown("""
 .verdict {border-radius: 12px; padding: 14px 18px; border: 1px solid; margin-bottom: 14px;}
 .verdict.ok {background: #eef6e8; border-color: #9cc58a; color: #24421a;}
 .verdict.warn {background: #fff4de; border-color: #e0ad55; color: #5c3f07;}
+.verdict.bad {background: #fdecea; border-color: #e3a19a; color: #6b1d14;}
 .v-label {font-size: .75rem; text-transform: uppercase; letter-spacing: .07em; opacity: .85;}
 .v-main {font-size: 1.7rem; font-weight: 700; line-height: 1.25;}
 </style>
@@ -134,6 +159,7 @@ st.markdown("""
 
 try:
     model = load_model()
+    reference = load_reference()
 except Exception as e:  # tampilkan pesan yang jelas bila file model belum lengkap
     st.error(f"Model gagal dimuat: {e}")
     st.stop()
@@ -179,10 +205,24 @@ with right:
     else:
         with st.spinner("Menganalisis…"):
             img224 = standardize(image)
-            probs, cam = predict_with_gradcam(model, img224)
+            probs, cam, emb = predict_with_gradcam(model, img224)
+            ood = ood_score(emb, reference)
         top = int(np.argmax(probs))
         conf = float(probs[top])
-        if conf >= CONF_THRESHOLD:
+        if ood > OOD_REJECT:
+            st.markdown("<div class='verdict bad'><div class='v-label'>Foto tidak dikenali</div>"
+                        "<div class='v-main'>Bukan foto biji kopi sangrai</div>"
+                        "<div>Foto ini terlalu berbeda dari 330 foto biji kopi yang dipakai saat training, "
+                        "jadi asalnya tidak ditebak. Model hanya mengenal biji kopi sangrai Aceh, Sidikalang, "
+                        "dan Toraja yang difoto dari atas di latar putih polos.</div></div>", unsafe_allow_html=True)
+            st.caption(f"Skor ketidakmiripan dengan data latih: {dec(ood)} (batas {dec(OOD_REJECT)})")
+        elif ood > OOD_WARN:
+            st.markdown(f"<div class='verdict warn'><div class='v-label'>Prediksi asal (foto kurang mirip data latih)</div>"
+                        f"<div class='v-main'>{LABELS[CLASSES[top]]}</div>"
+                        f"<div>Keyakinan model {pct(conf)}, tetapi foto ini cukup berbeda dari foto latih "
+                        f"(skor {dec(ood)}). Untuk hasil yang lebih bisa dipercaya, foto biji kopi dari atas "
+                        f"di latar putih polos.</div></div>", unsafe_allow_html=True)
+        elif conf >= CONF_THRESHOLD:
             st.markdown(f"<div class='verdict ok'><div class='v-label'>Prediksi asal</div>"
                         f"<div class='v-main'>{LABELS[CLASSES[top]]}</div>"
                         f"<div>Keyakinan model {pct(conf)}</div></div>", unsafe_allow_html=True)
@@ -192,18 +232,21 @@ with right:
                         f"<div>Keyakinan hanya {pct(conf)}. Hasil di bawah {pct(CONF_THRESHOLD, 0)} sebaiknya "
                         f"diperiksa manual atau difoto ulang dengan latar putih.</div></div>", unsafe_allow_html=True)
 
-        st.markdown("**Probabilitas tiap asal**")
-        for i in np.argsort(probs)[::-1]:
-            st.progress(float(probs[i]), text=f"{LABELS[CLASSES[i]]}: {pct(float(probs[i]))}")
+        if ood <= OOD_REJECT:  # probabilitas dan Grad-CAM hanya bermakna untuk foto biji kopi
+            st.markdown("**Probabilitas tiap asal**")
+            for i in np.argsort(probs)[::-1]:
+                st.progress(float(probs[i]), text=f"{LABELS[CLASSES[i]]}: {pct(float(probs[i]))}")
 
-        st.markdown("**Grad-CAM**: area foto yang paling memengaruhi prediksi (merah = paling berpengaruh)")
-        st.image(overlay(img224, cam), width="stretch")
+            st.markdown("**Grad-CAM**: area foto yang paling memengaruhi prediksi (merah = paling berpengaruh)")
+            st.image(overlay(img224, cam), width="stretch")
 
 with st.expander("Tentang model & tips penggunaan"):
     st.markdown("""
 - Arsitektur **ResNet-50** dengan *transfer learning* dua tahap (feature extraction, lalu fine-tuning blok `conv5`), dilatih pada 330 foto biji kopi hasil pemotretan mandiri.
 - ResNet-50 dipilih setelah dibandingkan dengan DenseNet-121 lewat validasi silang 5-fold: akurasi **95,45% vs 92,42%** (uji McNemar p = 0,041).
 - Foto diproses sama seperti saat training: koreksi orientasi EXIF, sisi terpanjang 512 px, lalu 224 × 224 piksel.
+
+- Foto yang terlalu berbeda dari foto latih (misalnya wajah, ruangan, atau gambar lain) ditolak. Caranya: embedding foto dibandingkan dengan embedding 330 foto kopi dataset, dan jika jaraknya di atas batas, asal tidak ditebak.
 
 **Tips:** gunakan latar putih polos dan cahaya merata. Model hanya mengenal tiga asal, jadi kopi dari daerah lain tetap akan dipetakan ke salah satunya. Prediksi dengan keyakinan di bawah 80% sebaiknya diperiksa ulang.
 """)
